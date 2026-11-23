@@ -6,10 +6,6 @@ const path = require("path");
 const fs = require("fs");
 const { domainToASCII } = require("url");
 
-// Random permanent community-admin slots.
-// Change this one number if you want more/fewer admins.
-const RANDOM_ADMIN_COUNT = 3;
-
 // ============================================================
 // CONFIGURATION
 // ============================================================
@@ -93,12 +89,6 @@ function sha(s) {
         .createHash("sha256")
         .update(s)
         .digest("hex");
-}
-
-function normalizePair(a, b) {
-    return a < b
-        ? [a, b]
-        : [b, a];
 }
 
 // ============================================================
@@ -216,81 +206,6 @@ function sendRegistrationFailure(ws, message) {
 }
 
 // ============================================================
-// RANDOM PERMANENT ADMINS
-// ============================================================
-
-function ensureRandomAdmins() {
-    db.get(
-        `SELECT COUNT(*) AS count FROM moderators WHERE active=1`,
-        [],
-        (e, row) => {
-            if (e) {
-                console.error("❌ Admin count check failed:", e.message);
-                return;
-            }
-
-            const current = row ? row.count : 0;
-            const needed = RANDOM_ADMIN_COUNT - current;
-
-            if (needed <= 0) return;
-
-            db.all(
-                `
-                SELECT username
-                FROM users
-                WHERE username NOT IN (SELECT username FROM moderators)
-                ORDER BY RANDOM()
-                LIMIT ?
-                `,
-                [needed],
-                (err, players) => {
-                    if (err) {
-                        console.error("❌ Random admin selection failed:", err.message);
-                        return;
-                    }
-
-                    (players || []).forEach(player => {
-                        db.run(
-                            `INSERT OR IGNORE INTO moderators(username,selected_at,active) VALUES(?,?,1)`,
-                            [player.username, Date.now()],
-                            insertErr => {
-                                if (!insertErr) {
-                                    console.log("👑 Random admin selected:", player.username);
-                                }
-                            }
-                        );
-                    });
-                }
-            );
-        }
-    );
-}
-
-function getAdmin(username, cb) {
-    db.get(
-        `SELECT 1 FROM moderators WHERE username=? AND active=1`,
-        [username],
-        (e, row) => cb(!e && !!row)
-    );
-}
-// ============================================================
-// PRESENCE
-// ============================================================
-
-function broadcastPresence(username, online, state) {
-    wss.clients.forEach(c => {
-        if (c.readyState === 1) {
-            c.send(JSON.stringify({
-                type: "PRESENCE_UPDATE",
-                username,
-                online,
-                state
-            }));
-        }
-    });
-}
-
-// ============================================================
 // SQLITE
 // ============================================================
 
@@ -366,6 +281,10 @@ db.serialize(() => {
             device TEXT
         )
     `);
+
+    db.run("ALTER TABLE users ADD COLUMN tier INTEGER NOT NULL DEFAULT 1 CHECK(tier BETWEEN 1 AND 7)", err => {
+        if (err && !/duplicate column name/i.test(err.message)) console.error("[TIER DB]", err.message);
+    });
 
     // Additive migrations for accounts created before email recovery existed.
     // Duplicate-column errors are expected on later server starts.
@@ -462,62 +381,6 @@ db.serialize(() => {
         )
     `);
 
-    // ================= FRIENDS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS friends (
-            user1 TEXT,
-            user2 TEXT,
-            created_at INTEGER,
-            UNIQUE(user1,user2)
-        )
-    `);
-
-    // ================= FRIEND REQUESTS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS friend_requests (
-            from_user TEXT,
-            to_user TEXT,
-            created_at INTEGER,
-            UNIQUE(from_user,to_user)
-        )
-    `);
-
-    // ================= BLOCKS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS blocks (
-            blocker TEXT,
-            blocked TEXT,
-            created_at INTEGER,
-            UNIQUE(blocker,blocked)
-        )
-    `);
-
-    // ================= RANDOM ADMINS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS moderators (
-            username TEXT PRIMARY KEY,
-            selected_at INTEGER,
-            active INTEGER DEFAULT 1
-        )
-    `);
-
-    // ================= ACCOUNT BANS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS account_bans (
-            username TEXT PRIMARY KEY,
-            reason TEXT,
-            banned_by TEXT,
-            created_at INTEGER
-        )
-    `);
-
-    // ================= TRUSTED DEVICES =================
-
     db.run(`
         CREATE TABLE IF NOT EXISTS trusted_devices (
             username TEXT NOT NULL,
@@ -529,43 +392,8 @@ db.serialize(() => {
         )
     `);
 
-    // ================= PLAYER REPORTS =================
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            reporter TEXT,
-            target TEXT,
-            reason TEXT,
-            created_at INTEGER,
-            status TEXT DEFAULT 'open'
-        )
-    `, () => {
-        ensureRandomAdmins();
-    });
 
 });
-// ============================================================
-// BLOCK CHECK
-// ============================================================
-
-function isBlocked(a, b, cb) {
-    db.get(
-        `
-        SELECT 1
-        FROM blocks
-        WHERE
-            (blocker=? AND blocked=?)
-            OR
-            (blocker=? AND blocked=?)
-        `,
-        [a, b, b, a],
-        (e, row) => {
-            cb(!!row);
-        }
-    );
-}
-
 // ============================================================
 // HWID
 // ============================================================
@@ -699,39 +527,10 @@ function flag(username, reason) {
 }
 
 // ============================================================
-// TIER
-// ============================================================
-
-function computeTier(stats) {
-    if ((stats.bossKills || 0) >= 25) {
-        return 7;
-    }
-
-    if ((stats.bossKills || 0) >= 18) {
-        return 6;
-    }
-
-    if ((stats.bossKills || 0) >= 12) {
-        return 5;
-    }
-
-    if ((stats.bossKills || 0) >= 8) {
-        return 4;
-    }
-
-    if ((stats.bossKills || 0) >= 5) {
-        return 3;
-    }
-
-    if ((stats.bossKills || 0) >= 3) {
-        return 2;
-    }
-
-    return 1;
-}
-// ============================================================
 // TRUSTED DEVICE REGISTRATION
 // ============================================================
+
+const TIER_REQUIREMENTS = [[1,100,5],[3,300,10],[5,700,20],[8,1500,35],[12,3000,60],[18,6000,90],[25,10000,150]];
 
 function base64Url(value) {
     return Buffer.from(value, "base64")
@@ -941,16 +740,9 @@ async function deletePlayerAccountAndData(usernameInput) {
         [username]
     );
 
-    // Delete every row that refers to this account. Reports are removed both
-    // when this player filed the report and when this player was reported.
+    // Delete retained account data.
     const statements = [
         ["DELETE FROM player_stats WHERE username = ?", [username]],
-        ["DELETE FROM friends WHERE user1 = ? OR user2 = ?", [username, username]],
-        ["DELETE FROM friend_requests WHERE from_user = ? OR to_user = ?", [username, username]],
-        ["DELETE FROM blocks WHERE blocker = ? OR blocked = ?", [username, username]],
-        ["DELETE FROM reports WHERE reporter = ? OR target = ?", [username, username]],
-        ["DELETE FROM account_bans WHERE username = ?", [username]],
-        ["DELETE FROM moderators WHERE username = ?", [username]],
         ["DELETE FROM trusted_devices WHERE username = ?", [username]],
         ["DELETE FROM registration_email_challenges WHERE username = ? COLLATE NOCASE", [username]],
         ["DELETE FROM recovery_email_challenges WHERE username = ? COLLATE NOCASE", [username]],
@@ -1003,17 +795,11 @@ async function deletePlayerAccountAndData(usernameInput) {
 async function resetDatabaseAndBackups() {
     const tablesToClear = [
         "player_stats",
-        "friends",
-        "friend_requests",
-        "blocks",
-        "reports",
-        "account_bans",
         "hwid_bans",
         "trusted_devices",
         "registration_email_challenges",
         "recovery_email_challenges",
         "email_api_rate_limits",
-        "moderators",
         "users"
     ];
 
@@ -1025,9 +811,6 @@ async function resetDatabaseAndBackups() {
             await runDatabaseStatement(`DELETE FROM ${table}`);
         }
 
-        await runDatabaseStatement(
-            "DELETE FROM sqlite_sequence WHERE name='reports'"
-        );
 
         await runDatabaseStatement("COMMIT");
     } catch (err) {
@@ -1443,7 +1226,6 @@ async function verifyRegistrationEmail(body, req, res) {
     }
 
     console.log("[EMAIL REGISTER] Verified recovery email and registered account:", row.username);
-    ensureRandomAdmins();
     emailApiJson(res, 200, {
         success: true,
         username: row.username,
@@ -1773,7 +1555,7 @@ const server = http.createServer((req, res) => {
 <style>body{font:16px system-ui,sans-serif;max-width:620px;margin:50px auto;padding:0 20px;background:#171717;color:#eee}main{border:1px solid #633;padding:24px;border-radius:12px;background:#222}label{display:block;margin:18px 0 6px}input{box-sizing:border-box;width:100%;padding:12px;background:#111;color:#fff;border:1px solid #777;border-radius:6px}button{margin-top:20px;padding:12px 18px;background:#a21d2b;color:#fff;border:0;border-radius:6px;font-weight:700;cursor:pointer}p{line-height:1.5}.warning{color:#ff9b9b;font-weight:700}a{color:#9cf}</style></head>
 <body><main><h1>Delete one player account</h1>
 <p class="warning">This permanently deletes the selected player's account and associated player data. This cannot be undone.</p>
-<p>It removes their account, saved stats and JSON backup, friendships, friend requests, blocks, reports filed by or against them, account ban, moderator assignment, trusted devices, email verification/recovery challenges, and active sessions. It does not delete other players' data or the database schema.</p>
+<p>It removes their account, saved stats and JSON backup, trusted devices, email verification/recovery challenges, and active sessions. It does not delete other players' data or the database schema.</p>
 <form method="post" action="/admin/delete-account" onsubmit="return confirm('FINAL WARNING: permanently delete this player account and all associated data?');">
 <label for="token">Admin reset token</label><input id="token" name="token" type="password" autocomplete="current-password" required>
 <label for="username">Exact player username</label><input id="username" name="username" maxlength="20" autocomplete="off" required>
@@ -1865,7 +1647,7 @@ const server = http.createServer((req, res) => {
 <title>Wasteland Arena — Database Reset</title>
 <style>body{font:16px system-ui,sans-serif;max-width:620px;margin:50px auto;padding:0 20px;background:#171717;color:#eee}main{border:1px solid #633;padding:24px;border-radius:12px;background:#222}label{display\:block;margin:18px 0 6px}input{box-sizing\:border-box;width:100%;padding:12px;background:#111;color:#fff;border:1px solid #777;border-radius:6px}button{margin-top:20px;padding:12px 18px;background:#a21d2b;color:#fff;border:0;border-radius:6px;font-weight:700;cursor\:pointer}p{line-height:1.5}.warning{color:#ff9b9b;font-weight:700}</style></head>
 <body><main><h1>Reset game database</h1>
-<p class="warning">This permanently deletes all accounts, player stats, friendships, reports, moderator assignments, account bans, hardware bans, trusted devices, and JSON stat backups.</p>
+<p class="warning">This permanently deletes all accounts, player stats, hardware bans, trusted devices, and JSON stat backups.</p>
 <p>This does not delete the database schema. Players will need to register again. This action cannot be undone.</p>
 <p><a href="/admin/delete-account" style="color:#9cf">Delete one player's account instead</a></p>
 <form method="post" action="/admin/reset" onsubmit="return confirm('FINAL WARNING: permanently erase all game data?');">
@@ -2027,95 +1809,6 @@ wss.on(
             }
 
             // ====================================================
-            // SERVER-AUTHORITATIVE ADMIN STATUS
-            // ====================================================
-
-            // Never let REGISTER/LOGIN or an unauthenticated message overwrite
-            // the identity bound to an already-authenticated WebSocket.
-            if (ws.authenticated && ws.username === username &&
-                type !== "REGISTER" && type !== "LOGIN") {
-                getAdmin(username, (admin) => {
-                    if (!ws.authenticated || ws.username !== username) return;
-                    ws.isAdmin = admin;
-
-                    if (ws.adminStatus !== admin) {
-                        ws.adminStatus = admin;
-                        ws.send(JSON.stringify({
-                            type: "ADMIN_STATUS",
-                            admin: admin
-                        }));
-                    }
-                });
-            }
-
-                        // ====================================================
-            // PRESENCE
-            // ====================================================
-
-            if (type === "PRESENCE_SET") {
-                ws.presence = data.state || "online";
-                ws.username = username;
-
-                broadcastPresence(
-                    username,
-                    true,
-                    ws.presence
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // CHAT
-            // ====================================================
-
-            if (type === "CHAT") {
-                const {
-                    message,
-                    channel,
-                    target,
-                    msgId
-                } = data;
-
-                if (!message || message.length > 200) {
-                    return;
-                }
-
-                // Server-side spam throttle.
-                if (!ws.lastChat) {
-                    ws.lastChat = 0;
-                }
-
-                if (Date.now() - ws.lastChat < 200) {
-                    return;
-                }
-
-                ws.lastChat = Date.now();
-
-                const payload = JSON.stringify({
-                    type: "CHAT_RESP",
-                    username,
-                    message,
-                    channel,
-                    target,
-                    msgId,
-                    serverTime: Date.now()
-                });
-
-                // IMPORTANT:
-                // Chat is intentionally broadcast to every connected client.
-                // SimpleChatUI performs the final whisper visibility filtering.
-                // DO NOT change this to target-only routing.
-
-                wss.clients.forEach(client => {
-                    if (client.readyState === 1) {
-                        client.send(payload);
-                    }
-                });
-
-                return;
-            }
-
             // ====================================================
             // REGISTER
             // ====================================================
@@ -2177,7 +1870,6 @@ wss.on(
                                 }
 
                                 console.log("Registered user:", canonicalUsername);
-                                ensureRandomAdmins();
                                 if (ws.readyState === 1) {
                                     ws.send(JSON.stringify({
                                         type: "REGISTER_RESP",
@@ -2202,8 +1894,6 @@ wss.on(
                 ws.authenticated = false;
                 ws.username = null;
                 ws.secret = null;
-                ws.isAdmin = false;
-                ws.adminStatus = false;
 
                 if (!password_hash || password_hash.length > 512) {
                     ws.send(JSON.stringify({
@@ -2289,607 +1979,40 @@ wss.on(
                                 return;
                             }
 
-                            db.get(
-                                `SELECT reason FROM account_bans WHERE username=?`,
-                                [username],
-                                (banErr, banRow) => {
-                                    if (banErr) {
-                                        console.error("[LOGIN] Account-ban lookup failed:", banErr.message);
-                                        ws.send(JSON.stringify({
-                                            type: "LOGIN_RESP",
-                                            success: false,
-                                            message: "Login is temporarily unavailable. Please try again."
-                                        }));
-                                        return;
-                                    }
-
-                                    if (banRow) {
-                                        ws.send(JSON.stringify({
-                                            type: "LOGIN_RESP",
-                                            success: false,
-                                            message: "Account banned: " +
-                                                (banRow.reason || "Moderator ban")
-                                        }));
-
-                                        return;
-                                    }
-
-                                    // Historical cheat flags are informational only.
-                                    // A login ban must come from account_bans or hwid_bans.
-
-                                    // Bind the account to its first device only when
-                                    // no device has been recorded. A different device
-                                    // is not evidence of cheating and must not be banned.
-                                    if (!row.device && device) {
-                                        db.run(
-                                            `UPDATE users SET device=? WHERE username=?`,
-                                            [device, username],
-                                            bindErr => {
-                                                if (bindErr) {
-                                                    console.error(
-                                                        "[LOGIN] Could not save initial device:",
-                                                        bindErr.message
-                                                    );
-                                                }
-                                            }
-                                        );
-                                    }
-
-                                    getAdmin(username, (admin) => {
-                                        ws.username = username;
-                                        ws.secret = row.secret;
-                                        ws.authenticated = true;
-                                        ws.isAdmin = admin;
-                                        ws.adminStatus = admin;
-
-                                        ws.send(JSON.stringify({
-                                            type: "LOGIN_RESP",
-                                            success: true,
-                                            message: "Login successful.",
-                                            secret: row.secret,
-                                            flags: row.cheat_flags,
-                                            admin: admin
-                                        }));
-
-                                        ws.send(JSON.stringify({
-                                            type: "ADMIN_STATUS",
-                                            admin: admin
-                                        }));
-                                    });
-                                }
-                            );
-                        }
-                    );
-                });
-
-                return;
-            }
-
-            // ====================================================
-            // PLAYER REPORT
-            // ====================================================
-
-            if (type === "REPORT_PLAYER") {
-                const target = String(data.target || "").trim();
-                const reason = String(data.reason || "")
-                    .trim()
-                    .slice(0, 500);
-
-                if (!target || target === username || !reason) {
-                    ws.send(JSON.stringify({
-                        type: "REPORT_PLAYER_RESP",
-                        success: false,
-                        message: "Invalid report."
-                    }));
-
-                    return;
-                }
-
-                // Small server-side report throttle.
-                const now = Date.now();
-
-                if (!ws.reportWindow || now - ws.reportWindow >= 60000) {
-                    ws.reportWindow = now;
-                    ws.reportCount = 0;
-                }
-
-                if ((ws.reportCount || 0) >= 5) {
-                    ws.send(JSON.stringify({
-                        type: "REPORT_PLAYER_RESP",
-                        success: false,
-                        message: "Too many reports. Try again later."
-                    }));
-
-                    return;
-                }
-
-                db.get(
-                    `SELECT username FROM users WHERE username=?`,
-                    [target],
-                    (e, targetRow) => {
-                        if (!targetRow) {
-                            ws.send(JSON.stringify({
-                                type: "REPORT_PLAYER_RESP",
-                                success: false,
-                                message: "Player does not exist."
-                            }));
-
-                            return;
-                        }
-
-                        ws.reportCount = (ws.reportCount || 0) + 1;
-
-                        db.run(
-                            `INSERT INTO reports(reporter,target,reason,created_at,status)
-                             VALUES(?,?,?,?,?)`,
-                            [username, target, reason, Date.now(), "open"],
-                            err => {
-                                ws.send(JSON.stringify({
-                                    type: "REPORT_PLAYER_RESP",
-                                    success: !err,
-                                    message: err
-                                        ? "Report failed."
-                                        : "Report submitted."
-                                }));
-                            }
-                        );
-                    }
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // ADMIN REPORTS LOAD
-            // ====================================================
-
-            if (type === "REPORTS_LOAD") {
-                getAdmin(username, (admin) => {
-                    if (!admin) {
-                        ws.send(JSON.stringify({
-                            type: "REPORTS_LOAD_RESP",
-                            success: false,
-                            reports: []
-                        }));
-
-                        return;
-                    }
-
-                    db.all(
-                        `SELECT id, reporter, target, reason, created_at, status
-                         FROM reports
-                         WHERE status='open'
-                         ORDER BY created_at DESC
-                         LIMIT 100`,
-                        [],
-                        (e, reports) => {
-                            ws.send(JSON.stringify({
-                                type: "REPORTS_LOAD_RESP",
-                                success: !e,
-                                reports: reports || []
-                            }));
-                        }
-                    );
-                });
-
-                return;
-            }
-            // ====================================================
-            // ADMIN ACCOUNT BAN
-            // ====================================================
-
-            if (type === "ACCOUNT_BAN") {
-                getAdmin(username, (admin) => {
-                    if (!admin) {
-                        ws.send(JSON.stringify({
-                            type: "ACCOUNT_BAN_RESP",
-                            success: false,
-                            message: "Not authorized."
-                        }));
-
-                        return;
-                    }
-
-                    const target = String(data.target || "").trim();
-                    const reason = String(
-                        data.reason || "Moderator ban"
-                    ).trim().slice(0, 300) || "Moderator ban";
-
-                    if (!target || target === username) {
-                        ws.send(JSON.stringify({
-                            type: "ACCOUNT_BAN_RESP",
-                            success: false,
-                            message: "You cannot ban yourself."
-                        }));
-
-                        return;
-                    }
-
-                    getAdmin(target, (targetIsAdmin) => {
-                        if (targetIsAdmin) {
-                            ws.send(JSON.stringify({
-                                type: "ACCOUNT_BAN_RESP",
-                                success: false,
-                                message: "Admins cannot ban another admin."
-                            }));
-
-                            return;
-                        }
-
-                        db.get(
-                            `SELECT username FROM users WHERE username=?`,
-                            [target],
-                            (e, row) => {
-                                if (!row) {
-                                    ws.send(JSON.stringify({
-                                        type: "ACCOUNT_BAN_RESP",
-                                        success: false,
-                                        message: "Player does not exist."
-                                    }));
-
-                                    return;
-                                }
-
+                            // Bind the account to its first device only when
+                            // no device has been recorded. A different device
+                            // is not evidence of cheating and must not be banned.
+                            if (!row.device && device) {
                                 db.run(
-                                    `INSERT INTO account_bans(username,reason,banned_by,created_at)
-                                     VALUES(?,?,?,?)
-                                     ON CONFLICT(username) DO UPDATE SET
-                                         reason=excluded.reason,
-                                         banned_by=excluded.banned_by,
-                                         created_at=excluded.created_at`,
-                                    [target, reason, username, Date.now()],
-                                    err => {
-                                        if (err) {
-                                            ws.send(JSON.stringify({
-                                                type: "ACCOUNT_BAN_RESP",
-                                                success: false,
-                                                message: "Ban failed."
-                                            }));
-
-                                            return;
-                                        }
-
-                                        ws.send(JSON.stringify({
-                                            type: "ACCOUNT_BAN_RESP",
-                                            success: true,
-                                            target: target,
-                                            message: "Account banned."
-                                        }));
-
-                                        // Immediately remove the banned account if online.
-                                        wss.clients.forEach(client => {
-                                            if (client.username === target) {
-                                                try {
-                                                    client.send(JSON.stringify({
-                                                        type: "ACCOUNT_BANNED",
-                                                        message: "Your account was banned by a moderator.",
-                                                        reason: reason
-                                                    }));
-                                                } catch {}
-
-                                                try {
-                                                    client.close(4003, "Account banned");
-                                                } catch {}
-                                            }
-                                        });
-                                    }
-                                );
-                            }
-                        );
-                    });
-                });
-
-                return;
-            }
-
-            // ====================================================
-            // ADMIN ACCOUNT UNBAN
-            // ====================================================
-
-            if (type === "ACCOUNT_UNBAN") {
-                getAdmin(username, (admin) => {
-                    if (!admin) {
-                        ws.send(JSON.stringify({
-                            type: "ACCOUNT_UNBAN_RESP",
-                            success: false,
-                            message: "Not authorized."
-                        }));
-
-                        return;
-                    }
-
-                    const target = String(data.target || "").trim();
-
-                    if (!target) {
-                        ws.send(JSON.stringify({
-                            type: "ACCOUNT_UNBAN_RESP",
-                            success: false,
-                            message: "Invalid player."
-                        }));
-
-                        return;
-                    }
-
-                    db.run(
-                        `DELETE FROM account_bans WHERE username=?`,
-                        [target],
-                        err => {
-                            ws.send(JSON.stringify({
-                                type: "ACCOUNT_UNBAN_RESP",
-                                success: !err,
-                                target: target,
-                                message: err
-                                    ? "Unban failed."
-                                    : "Account unbanned."
-                            }));
-                        }
-                    );
-                });
-
-                return;
-            }
-            // ====================================================
-            // FRIEND REQUEST
-            // ====================================================
-
-            if (type === "FRIEND_REQUEST") {
-                const target = data.target;
-
-                if (!target || username === target) {
-                    return;
-                }
-
-                isBlocked(username, target, (blocked) => {
-                    if (blocked) {
-                        return;
-                    }
-
-                    const [u1, u2] = normalizePair(username, target);
-
-                    db.get(
-                        `
-                        SELECT 1
-                        FROM friends
-                        WHERE user1=? AND user2=?
-                        `,
-                        [u1, u2],
-                        (e, row) => {
-                            if (row) {
-                                return;
-                            }
-
-                            db.run(
-                                `
-                                INSERT OR IGNORE INTO friend_requests
-                                VALUES(?,?,?)
-                                `,
-                                [username, target, Date.now()]
-                            );
-                        }
-                    );
-                });
-
-                return;
-            }
-
-            // ====================================================
-            // FRIEND WITHDRAW
-            // ====================================================
-
-            if (type === "FRIEND_WITHDRAW") {
-                db.run(
-                    `
-                    DELETE FROM friend_requests
-                    WHERE from_user=? AND to_user=?
-                    `,
-                    [username, data.target]
-                );
-
-                return;
-            }
-
-
-            // ====================================================
-            // FRIEND ACCEPT
-            // ====================================================
-            if (type === "FRIEND_ACCEPT") {
-                const target = data.target;
-
-                if (!target || username === target) {
-                    return;
-                }
-
-                const pair = normalizePair(username, target);
-                const u1 = pair[0];
-                const u2 = pair[1];
-
-                db.get(
-                    "SELECT 1 FROM friend_requests WHERE from_user = ? AND to_user = ?",
-                    [target, username],
-                    (err, row) => {
-                        if (err) {
-                            console.error(
-                                "[FRIEND_ACCEPT] Request lookup failed:",
-                                err.message
-                            );
-                            return;
-                        }
-
-                        if (!row) {
-                            return;
-                        }
-
-                        db.run(
-                            "INSERT OR IGNORE INTO friends (user1, user2, created_at) VALUES (?, ?, ?)",
-                            [u1, u2, Date.now()],
-                            insertErr => {
-                                if (insertErr) {
-                                    console.error(
-                                        "[FRIEND_ACCEPT] Friend insert failed:",
-                                        insertErr.message
-                                    );
-                                    return;
-                                }
-
-                                db.run(
-                                    "DELETE FROM friend_requests WHERE from_user = ? AND to_user = ?",
-                                    [target, username],
-                                    deleteErr => {
-                                        if (deleteErr) {
+                                    `UPDATE users SET device=? WHERE username=?`,
+                                    [device, username],
+                                    bindErr => {
+                                        if (bindErr) {
                                             console.error(
-                                                "[FRIEND_ACCEPT] Request deletion failed:",
-                                                deleteErr.message
+                                                "[LOGIN] Could not save initial device:",
+                                                bindErr.message
                                             );
                                         }
                                     }
                                 );
                             }
-                        );
-                    }
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // FRIEND REJECT
-            // ====================================================
-
-            if (type === "FRIEND_REJECT") {
-                db.run(
-                    `
-                    DELETE FROM friend_requests
-                    WHERE from_user=? AND to_user=?
-                    `,
-                    [data.target, username]
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // FRIEND DELETE
-            // ====================================================
-
-            if (type === "FRIEND_DELETE") {
-                const [u1, u2] = normalizePair(username, data.target);
-
-                db.run(
-                    `
-                    DELETE FROM friends
-                    WHERE user1=? AND user2=?
-                    `,
-                    [u1, u2]
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // BLOCK ADD
-            // ====================================================
-
-            if (type === "BLOCK_ADD") {
-                const target = data.target;
-
-                if (!target || username === target) {
-                    return;
-                }
-
-                db.serialize(() => {
-                    db.run(
-                        `
-                        INSERT OR IGNORE INTO blocks
-                        VALUES(?,?,?)
-                        `,
-                        [username, target, Date.now()]
-                    );
-
-                    const [u1, u2] = normalizePair(username, target);
-
-                    db.run(
-                        `
-                        DELETE FROM friends
-                        WHERE user1=? AND user2=?
-                        `,
-                        [u1, u2]
-                    );
-
-                    db.run(
-                        `
-                        DELETE FROM friend_requests
-                        WHERE
-                            (from_user=? AND to_user=?)
-                            OR
-                            (from_user=? AND to_user=?)
-                        `,
-                        [username, target, target, username]
+                            ws.username = username;
+                            ws.secret = row.secret;
+                            ws.authenticated = true;
+                            ws.send(JSON.stringify({
+                                type: "LOGIN_RESP",
+                                success: true,
+                                message: "Login successful.",
+                                secret: row.secret,
+                                flags: row.cheat_flags
+                            }));
+                        }
                     );
                 });
 
                 return;
             }
 
-            // ====================================================
-            // BLOCK REMOVE
-            // ====================================================
-
-            if (type === "BLOCK_REMOVE") {
-                db.run(
-                    `
-                    DELETE FROM blocks
-                    WHERE blocker=? AND blocked=?
-                    `,
-                    [username, data.target]
-                );
-
-                return;
-            }
-
-            // ====================================================
-            // LOAD FRIENDS
-            // ====================================================
-
-            if (type === "FRIENDS_LOAD") {
-                db.all(
-                    `
-                    SELECT *
-                    FROM friends
-                    WHERE user1=? OR user2=?
-                    `,
-                    [username, username],
-                    (e, friends) => {
-                        db.all(
-                            `
-                            SELECT *
-                            FROM friend_requests
-                            WHERE to_user=?
-                            `,
-                            [username],
-                            (e, requests) => {
-                                db.all(
-                                    `
-                                    SELECT blocked
-                                    FROM blocks
-                                    WHERE blocker=?
-                                    `,
-                                    [username],
-                                    (e, blocks) => {
-                                        ws.send(JSON.stringify({
-                                            type: "FRIENDS_LOAD_RESP",
-                                            friends: friends || [],
-                                            requests: requests || [],
-                                            blocks: blocks || []
-                                        }));
-                                    }
-                                );
-                            }
-                        );
-                    }
-                );
-
-                return;
-            }
             // ====================================================
             // STATS SAVE
             // ====================================================
@@ -3016,34 +2139,34 @@ wss.on(
             // TIER LOAD
             // ====================================================
 
-            if (type === "TIER_LOAD") {
-                db.get(
-                    `
-                    SELECT json
-                    FROM player_stats
-                    WHERE username=?
-                    `,
-                    [username],
-                    (e, row) => {
-                        let stats = {};
-
-                        try {
-                            stats = row ? JSON.parse(row.json) : {};
-                        } catch {
-                            stats = {};
-                        }
-
-                        const tier = computeTier(stats);
-                        const tierSignature = sign("TIER_" + tier, ws.secret);
-
-                        ws.send(JSON.stringify({
-                            type: "TIER_RESP",
-                            tier,
-                            sig: tierSignature
-                        }));
+            // Persistent tier progression, using saved stats only.
+            if (type === "TIER_LOAD" || type === "TIER_PROMOTE") {
+                const sessionSecret = ws.secret;
+                try {
+                    if (type === "TIER_PROMOTE" && Number.isInteger(data.tier) && data.tier >= 1 && data.tier < 7) {
+                        const req = TIER_REQUIREMENTS[data.tier - 1];
+                        // Atomic compare-and-increment prevents duplicate promotion requests.
+                        await dbRunAsync(`UPDATE users SET tier = tier + 1
+                            WHERE username = ? AND secret = ? AND tier = ?
+                            AND EXISTS (SELECT 1 FROM player_stats
+                                WHERE username = users.username AND
+                                CASE WHEN json_valid(json) THEN
+                                    json_type(json, '$.bossKills') IN ('integer','real') AND
+                                    json_type(json, '$.bloodShards') IN ('integer','real') AND
+                                    json_type(json, '$.timeSurvived') IN ('integer','real') AND
+                                    json_extract(json, '$.bossKills') >= ? AND
+                                    json_extract(json, '$.bloodShards') >= ? AND
+                                    json_extract(json, '$.timeSurvived') >= ?
+                                ELSE 0 END)`,
+                            [username, sessionSecret, data.tier, req[0], req[1], req[2] * 60]);
                     }
-                );
-
+                    const row = await dbGetAsync("SELECT tier FROM users WHERE username = ? AND secret = ?", [username, sessionSecret]);
+                    if (!row || !ws.authenticated || ws.username !== username || ws.secret !== sessionSecret || ws.readyState !== 1) return;
+                    const tier = row.tier;
+                    ws.send(JSON.stringify({ type: "TIER_RESP", tier, sig: sign("TIER_" + tier, sessionSecret) }));
+                } catch (err) {
+                    console.error("[TIER] Database operation failed:", err.message);
+                }
                 return;
             }
         }); // End ws.on("message")
@@ -3078,7 +2201,6 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log("🚀 Auth server running on port", PORT);
     console.log("🌐 Listening on 0.0.0.0");
     console.log("📁 SQLite database:", DB_PATH);
-    console.log("👑 Permanent random admin slots:", RANDOM_ADMIN_COUNT);
     console.log("📁 Backups:", BACKUP_DIR);
     console.log("❤️ Health endpoint:", "/health");
     console.log("==========================================");
