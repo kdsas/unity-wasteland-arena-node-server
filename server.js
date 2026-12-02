@@ -1099,6 +1099,7 @@ wss.on(
                 return;
             }
 
+            if (!data || typeof data !== "object" || Array.isArray(data)) return;
             const type = String(data.type || "").trim();
             const username = String(data.username || "").trim();
             // Accept both field spellings so clients using camelCase do not
@@ -1112,6 +1113,14 @@ wss.on(
             const device = data.device;
 
             if (!type || !username) {
+                if (type === "STATS_LOAD" || type === "STATS_SAVE") {
+                    if (ws.readyState === 1) ws.send(JSON.stringify({
+                        type: type + "_RESP", success: false, json: "{}",
+                        requestId: typeof data.requestId === "string" ? data.requestId : "",
+                        message: "Username required."
+                    }));
+                    return;
+                }
                 if (type === "REGISTER" || type === "LOGIN") {
                     ws.send(JSON.stringify({
                         type: type === "REGISTER" ? "REGISTER_RESP" : "LOGIN_RESP",
@@ -1133,16 +1142,9 @@ wss.on(
             // SECURITY
             // ====================================================
 
-            // Registration and login establish identity. All other game
-            // messages must arrive on the authenticated WebSocket session.
-            // Do not validate a generic HMAC here: message types use different
-            // payloads, and comparing every signature to sign(username, secret)
-            // incorrectly rejects legitimate requests.
-            if (type !== "REGISTER" && type !== "LOGIN" && type !== "TIER_LOAD" && type !== "TIER_PROMOTE") {
-                if (!ws.authenticated || ws.username !== username) {
-                    // Quietly reject unauthenticated or mismatched requests.
-                    return;
-                }
+            // Stats and tier requests authenticate using the stored account secret.
+            if (!["REGISTER", "LOGIN", "TIER_LOAD", "TIER_PROMOTE", "STATS_LOAD", "STATS_SAVE"].includes(type)) {
+                if (!ws.authenticated || ws.username !== username) return;
             }
 
             // ====================================================
@@ -1353,121 +1355,92 @@ wss.on(
             // STATS SAVE
             // ====================================================
 
-            if (type === "STATS_SAVE") {
-                db.get(
-                    `
-                    SELECT secret, last_stats_hash
-                    FROM users
-                    WHERE username=?
-                    `,
-                    [username],
-                    (e, user) => {
-                        if (!user) {
-                            return;
-                        }
-
-                        // The WebSocket session was authenticated at LOGIN.
-                        // Validate the stats payload itself instead of rejecting
-                        // it based on a client-specific signature representation.
-                        if (typeof json !== "string" || json.length > 1_000_000) {
-                            return;
-                        }
-
-                        const newHash = sha(json);
-
-                        if (newHash === user.last_stats_hash) {
-                            return;
-                        }
-
-                        db.get(
-                            `
-                            SELECT json
-                            FROM player_stats
-                            WHERE username=?
-                            `,
-                            [username],
-                            (e, row) => {
-                                let oldS = {};
-                                let newS;
-
-                                try {
-                                    oldS = row ? JSON.parse(row.json) : {};
-                                    newS = JSON.parse(json);
-                                } catch {
-                                    flag(username, "BAD_STATS_JSON");
-                                    return;
-                                }
-
-                                if (isImpossible(oldS, newS)) {
-                                    flag(username, "IMPOSSIBLE_PROGRESS");
-                                    return;
-                                }
-
-                                db.run(
-                                    `
-                                    INSERT INTO player_stats(username, json)
-                                    VALUES(?,?)
-                                    ON CONFLICT(username)
-                                    DO UPDATE SET json=excluded.json
-                                    `,
-                                    [username, json]
-                                );
-
-                                db.run(
-                                    `
-                                    UPDATE users
-                                    SET last_stats_hash=?
-                                    WHERE username=?
-                                    `,
-                                    [newHash, username]
-                                );
-
-                                // Persistent backup on Railway Volume.
-                                try {
-                                    fs.writeFileSync(
-                                        path.join(BACKUP_DIR, `${username}.json`),
-                                        json
-                                    );
-                                } catch (err) {
-                                    console.error(
-                                        "❌ Stats backup failed:",
-                                        err
-                                    );
-                                }
-                            }
-                        );
+            if (type === "STATS_SAVE" || type === "STATS_LOAD") {
+                const saving = type === "STATS_SAVE";
+                const requestId = typeof data.requestId === "string" ? data.requestId : "";
+                const respond = (success, message, payload = "{}") => {
+                    if (ws.readyState !== 1) return;
+                    ws.send(JSON.stringify(saving
+                        ? { type: "STATS_SAVE_RESP", success, requestId, message }
+                        : { type: "STATS_LOAD_RESP", success, requestId, message, json: payload }));
+                };
+                const accountSecret = typeof secret === "string" && secret ? secret :
+                    (ws.authenticated && ws.username === username ? ws.secret : "");
+                try {
+                    const user = await dbGetAsync(`SELECT secret, cheat_flags, device,
+                        EXISTS(SELECT 1 FROM hwid_bans WHERE hwid = users.device) AS device_banned
+                        FROM users WHERE username = ?`, [username]);
+                    if (!user || !safeTokenEquals(accountSecret, user.secret)) {
+                        respond(false, "Account authentication failed. Please log in again.");
+                        return;
                     }
-                );
-
-                return;
-            }
-            // ====================================================
-            // STATS LOAD
-            // ====================================================
-
-            if (type === "STATS_LOAD") {
-                db.get(
-                    `SELECT json FROM player_stats WHERE username=?`,
-                    [username],
-                    (e, row) => {
-                        if (e) {
-                            console.error("[STATS_LOAD] Database read failed:", e.message);
-                            ws.send(JSON.stringify({
-                                type: "STATS_LOAD_RESP",
-                                success: false,
-                                json: "{}"
-                            }));
-                            return;
-                        }
-
-                        ws.send(JSON.stringify({
-                            type: "STATS_LOAD_RESP",
-                            success: true,
-                            json: row ? row.json : "{}"
-                        }));
+                    if (Number(user.cheat_flags) >= 3 || user.device_banned) {
+                        respond(false, "Account or device banned.");
+                        return;
                     }
-                );
-
+                    const row = await dbGetAsync("SELECT json FROM player_stats WHERE username = ?", [username]);
+                    if (!saving) {
+                        respond(true, "Stats loaded.", row ? row.json : "{}");
+                        return;
+                    }
+                    if (typeof json !== "string" || json.length > 1_000_000 ||
+                        !safeTokenEquals(sig, sign(json, user.secret))) {
+                        respond(false, "Invalid stats payload or signature.");
+                        return;
+                    }
+                    let newS, oldS;
+                    try {
+                        newS = JSON.parse(json);
+                        oldS = row ? JSON.parse(row.json) : {};
+                    } catch {
+                        respond(false, "Invalid stats JSON.");
+                        return;
+                    }
+                    const fields = ["kills", "bossKills", "bloodShards", "timeSurvived", "damageTaken", "xp"];
+                    if (!newS || typeof newS !== "object" || Array.isArray(newS) ||
+                        fields.some(k => !Number.isFinite(newS[k]) || newS[k] < 0) ||
+                        ["kills", "bossKills", "bloodShards"].some(k => !Number.isSafeInteger(newS[k]))) {
+                        respond(false, "Invalid stat values.");
+                        return;
+                    }
+                    if (row && row.json === json) {
+                        respond(true, "Stats already saved.");
+                        return;
+                    }
+                    if (isImpossible(oldS, newS)) {
+                        flag(username, "IMPOSSIBLE_PROGRESS");
+                        respond(false, "Stats rejected by progress validation.");
+                        return;
+                    }
+                    // Compare the previous snapshot and recheck credentials in the write.
+                    // A concurrent change must not silently overwrite a newer snapshot.
+                    const result = await dbRunAsync(`INSERT INTO player_stats(username, json)
+                        SELECT username, ? FROM users WHERE username = ? AND secret = ?
+                        AND COALESCE(cheat_flags, 0) < 3
+                        AND NOT EXISTS(SELECT 1 FROM hwid_bans WHERE hwid = users.device)
+                        ON CONFLICT(username) DO UPDATE SET json = excluded.json
+                        WHERE player_stats.json = ?`, [json, username, accountSecret, row ? row.json : null]);
+                    if (result.changes !== 1) {
+                        respond(false, "Stats changed concurrently or account unavailable. Retry save.");
+                        return;
+                    }
+                    // The stats row is authoritative; the hash is auxiliary metadata.
+                    try {
+                        await dbRunAsync("UPDATE users SET last_stats_hash = ? WHERE username = ? AND secret = ? AND EXISTS (SELECT 1 FROM player_stats WHERE username = users.username AND json = ?)",
+                            [sha(json), username, accountSecret, json]);
+                        const backupName = `${username}.json`;
+                        if (path.basename(backupName) === backupName) {
+                            const latest = await dbGetAsync("SELECT json FROM player_stats WHERE username = ?", [username]);
+                            if (latest && latest.json === json) fs.writeFileSync(path.join(BACKUP_DIR, backupName), json);
+                        }
+                    } catch (err) {
+                        console.error("[STATS] Auxiliary hash or backup failed:", err.message);
+                    }
+                    respond(true, "Stats saved.");
+                } catch (err) {
+                    console.error("[STATS] Database operation failed:", err.message);
+                    respond(false, "Stats service temporarily unavailable. Please retry.");
+                }
                 return;
             }
 
@@ -1614,3 +1587,4 @@ function shutdown(signal) {
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));  
+
