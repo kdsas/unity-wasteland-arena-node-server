@@ -1082,6 +1082,9 @@ const wss = new WebSocketServer({
 wss.on(
     "connection",
     (ws, request) => {
+        ws.loginGeneration = 0;
+        ws.on("close", () => { ws.loginGeneration++; ws.authenticated = false; ws.username = null; ws.secret = null; });
+        ws.on("error", err => console.warn("[AUTH SOCKET]", err.message));
         ws.clientIp = request ? requestClientIp(request) : "unknown";
         console.log("🔌 WebSocket client connected");
 
@@ -1229,13 +1232,15 @@ wss.on(
             // ====================================================
 
             if (type === "LOGIN") {
+                const generation = ++ws.loginGeneration;
+                const currentLogin = () => ws.readyState === 1 && ws.loginGeneration === generation;
                 // A failed re-login must not retain a prior session identity.
                 ws.authenticated = false;
                 ws.username = null;
                 ws.secret = null;
 
                 if (!password_hash || password_hash.length > 512) {
-                    ws.send(JSON.stringify({
+                    if (currentLogin()) ws.send(JSON.stringify({
                         type: "LOGIN_RESP",
                         success: false,
                         message: "Enter a valid username and password."
@@ -1257,7 +1262,7 @@ wss.on(
                     );
 
                     if (!ipAllowed || !accountAllowed) {
-                        ws.send(JSON.stringify({
+                        if (currentLogin()) ws.send(JSON.stringify({
                             type: "LOGIN_RESP",
                             success: false,
                             message: "Too many login attempts. Please wait before trying again."
@@ -1266,7 +1271,7 @@ wss.on(
                     }
                 } catch (rateLimitErr) {
                     console.error("[LOGIN] Rate-limit check failed:", rateLimitErr.message);
-                    ws.send(JSON.stringify({
+                    if (currentLogin()) ws.send(JSON.stringify({
                         type: "LOGIN_RESP",
                         success: false,
                         message: "Login is temporarily unavailable. Please try again."
@@ -1275,8 +1280,9 @@ wss.on(
                 }
 
                 isHWIDBanned(device, (reason) => {
+                    if (!currentLogin()) return;
                     if (reason) {
-                        ws.send(JSON.stringify({
+                        if (currentLogin()) ws.send(JSON.stringify({
                             type: "LOGIN_RESP",
                             success: false,
                             message: "HWID BANNED: " + reason
@@ -1297,9 +1303,10 @@ wss.on(
                         `,
                         [username],
                         (e, row) => {
+                            if (!currentLogin()) return;
                             if (e) {
                                 console.error("[LOGIN] Account lookup failed:", e.message);
-                                ws.send(JSON.stringify({
+                                if (currentLogin()) ws.send(JSON.stringify({
                                     type: "LOGIN_RESP",
                                     success: false,
                                     message: "Login is temporarily unavailable. Please try again."
@@ -1308,7 +1315,7 @@ wss.on(
                             }
 
                             if (!row || row.password_hash !== password_hash) {
-                                ws.send(JSON.stringify({
+                                if (currentLogin()) ws.send(JSON.stringify({
                                     type: "LOGIN_RESP",
                                     success: false,
                                     message: "Incorrect username or password."
@@ -1337,7 +1344,7 @@ wss.on(
                             ws.username = username;
                             ws.secret = row.secret;
                             ws.authenticated = true;
-                            ws.send(JSON.stringify({
+                            if (currentLogin()) ws.send(JSON.stringify({
                                 type: "LOGIN_RESP",
                                 success: true,
                                 message: "Login successful.",
@@ -1587,4 +1594,3 @@ function shutdown(signal) {
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));  
-
