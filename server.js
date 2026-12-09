@@ -1341,6 +1341,10 @@ wss.on(
                                     }
                                 );
                             }
+                            if (Number(row.cheat_flags) >= 3) {
+                                if (currentLogin()) ws.send(JSON.stringify({type: "LOGIN_RESP", success: false, message: "Account banned."}));
+                                return;
+                            }
                             ws.username = username;
                             ws.secret = row.secret;
                             ws.authenticated = true;
